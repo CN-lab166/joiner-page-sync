@@ -1,0 +1,35 @@
+name: Joiner page sync
+
+on:
+  schedule:
+    # How often the sync runs: every 5 minutes, the fastest GitHub allows.
+    # This repository is public, so the runs do not use up paid minutes.
+    # If it is ever made private, change this to '*/30 * * * *' to stay inside the free allowance.
+    - cron: '*/5 * * * *'
+  # Lets you run it by hand from the Actions tab.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview only: show what would change, write nothing'
+        type: boolean
+        default: false
+
+# Never let two runs overlap.
+concurrency:
+  group: joiner-page-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Update Balances and Ready for Shipping
+        env:
+          NOTION_TOKEN: ${{ secrets.NOTION_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python3 sync.py

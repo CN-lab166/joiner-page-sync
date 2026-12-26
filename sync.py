@@ -1,0 +1,273 @@
+"""Joiner page sync for Kit & Cam's Notion workspace.
+
+Keeps two "mirror" databases current so every joiner page can show one list
+across all four Claims databases:
+
+  Balances            one row per claim with money owed (Due (USD) of half a cent or more)
+  Ready for Shipping  one row per claim whose "Ready for Shipping GOs Only" formula is filled
+
+Each run:
+  1. asks the four Claims databases only for the rows that matter
+  2. compares them with what the two mirrors already hold
+  3. creates rows that are new, rewrites rows that changed, removes rows that no longer apply
+
+It only ever touches mirror rows it created itself (rows with a Source claim).
+Nothing in the Claims databases is ever written to.
+
+Settings come from the environment:
+  NOTION_TOKEN   required. A Notion token with access to the databases below.
+  DRY_RUN        optional. Set to 1 to print what would change without writing.
+"""
+
+import datetime
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = 'https://api.notion.com/v1/'
+VERSION = '2025-09-03'
+
+# Data source ids (the id of the table inside each database).
+CLAIMS = {
+    'know': '697aa1fc-d25e-82ac-8a4c-07c70eb700ff',      # KNOW Claims
+    'suiatsu': '07caa1fc-d25e-83ba-b1d4-87ec00232610',   # Suiatsu Claims
+    'tt': 'a9016c2a-6b39-4f51-a023-56712a6c5475',        # This & That Claims
+    'kc': 'caf964d7-9160-449a-9241-00f0f74d6ba9',        # Kit & Cam's Claims
+}
+BALANCES = '441aa1fc-d25e-8139-bd99-000bd0cbc48c'
+SHIPPING = '441aa1fc-d25e-81a6-a99a-000b624de625'
+
+# Name of the relation from each Claims database to its admin GO database.
+GO_RELATION = {'know': ' KNOW GO', 'suiatsu': 'GO', 'tt': 'GO', 'kc': 'GO'}
+
+MIN_DUE = 0.005   # same cutoff the Payment Status formula uses
+PAUSE = 0.34      # seconds between writes, to stay under Notion's rate limit
+
+TOKEN = os.environ.get('NOTION_TOKEN', '').strip()
+DRY_RUN = os.environ.get('DRY_RUN', '').strip().lower() in ('1', 'true', 'yes')
+
+
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(API + path, data=data, method=method, headers={
+        'Authorization': 'Bearer ' + TOKEN,
+        'Notion-Version': VERSION,
+        'Content-Type': 'application/json',
+    })
+    for attempt in range(6):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as res:
+                return json.load(res)
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors='replace')[:300]
+            if e.code in (409, 429, 500, 502, 503, 504) and attempt < 5:
+                wait = float(e.headers.get('Retry-After') or 0) or 2.0 * (attempt + 1)
+                time.sleep(min(wait, 30))
+                continue
+            raise RuntimeError('%s %s failed: %s %s' % (method, path.split('?')[0], e.code, detail))
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < 5:
+                time.sleep(2.0 * (attempt + 1))
+                continue
+            raise RuntimeError('%s %s failed: %s' % (method, path.split('?')[0], e))
+
+
+def query(data_source, filt=None):
+    rows, cursor = [], None
+    while True:
+        body = {'page_size': 100}
+        if filt:
+            body['filter'] = filt
+        if cursor:
+            body['start_cursor'] = cursor
+        res = api('POST', 'data_sources/%s/query' % data_source, body)
+        rows.extend(res['results'])
+        if not res.get('has_more'):
+            return rows
+        cursor = res['next_cursor']
+
+
+def value(prop):
+    """Plain value of a formula, text or title property."""
+    if not prop:
+        return ''
+    kind = prop.get('type')
+    if kind == 'formula':
+        f = prop['formula']
+        return f.get(f['type'])
+    if kind in ('rich_text', 'title'):
+        return ''.join(x.get('plain_text', '') for x in prop[kind])
+    return prop.get(kind)
+
+
+def clean(page_id):
+    return (page_id or '').replace('-', '').lower()
+
+
+_titles = {}
+
+
+def page_title(page_id):
+    if page_id not in _titles:
+        page = api('GET', 'pages/' + page_id)
+        name = ''
+        for prop in page.get('properties', {}).values():
+            if prop.get('type') == 'title':
+                name = ''.join(x.get('plain_text', '') for x in prop['title'])
+        _titles[page_id] = name or '(untitled)'
+    return _titles[page_id]
+
+
+def go_of(stack, props):
+    """(GO page id, fallback name). The id is the joiner-facing GO page from the
+    GO Page rollup. If a claim has none, fall back to the admin GO entry's name."""
+    for item in props.get('GO Page', {}).get('rollup', {}).get('array', []):
+        related = item.get('relation') or []
+        if related:
+            return related[0]['id'], ''
+    admin = props.get(GO_RELATION[stack], {}).get('relation', [])
+    if admin:
+        return None, page_title(admin[0]['id'])
+    return None, '(no GO)'
+
+
+def base_row(stack, page):
+    props = page['properties']
+    go_id, go_name = go_of(stack, props)
+    return {
+        'source': '%s:%s' % (stack, page['id']),
+        'claim_url': page.get('url', ''),
+        'go_id': go_id,
+        'go_name': go_name,
+        'claims': (value(props.get('Claims')) or '')[:2000],
+        'joiners': sorted(clean(r['id']) for r in props.get('Username', {}).get('relation', [])),
+    }
+
+
+def collect():
+    """Read the four Claims databases. Returns (rows owed, rows ready to ship)."""
+    owed, ship = [], []
+    owed_filter = {'property': 'Due (USD)', 'formula': {'number': {'greater_than_or_equal_to': MIN_DUE}}}
+    # Narrow to GOs marked Ready for Shipping, then let the workspace's own
+    # "Ready for Shipping GOs Only" formula make the final call on each claim.
+    ship_filter = {'property': 'GO Status', 'rollup': {'any': {'select': {'equals': 'Ready for Shipping'}}}}
+    for stack, source in CLAIMS.items():
+        for page in query(source, owed_filter):
+            props = page['properties']
+            due = value(props.get('Due (USD)')) or 0
+            if due < MIN_DUE:
+                continue
+            row = base_row(stack, page)
+            row.update({
+                'due': round(due, 2),
+                'status': (value(props.get('Payment Status')) or '')[:2000],
+                'summary': (value(props.get('Summary:')) or '')[:2000],
+            })
+            owed.append(row)
+        for page in query(source, ship_filter):
+            if value(page['properties'].get('Ready for Shipping GOs Only')):
+                ship.append(base_row(stack, page))
+    return owed, ship
+
+
+def text(s):
+    return [{'type': 'text', 'text': {'content': s}}] if s else []
+
+
+def properties(row, stamp, with_money):
+    source = text(row['source'])
+    if row['claim_url']:
+        source[0]['text']['link'] = {'url': row['claim_url']}   # admin click-through to the claim
+    if row['go_id']:
+        go = [{'type': 'mention', 'mention': {'type': 'page', 'page': {'id': row['go_id']}}}]
+    else:
+        go = text(row['go_name'])
+    out = {
+        'N/A': {'title': []},   # Notion requires a title; it is left blank on purpose
+        'GO Page': {'rich_text': go},
+        'Claims': {'rich_text': text(row['claims'])},
+        'Username': {'relation': [{'id': j} for j in row['joiners']]},
+        'Source claim': {'rich_text': source},
+        'Last synced': {'date': {'start': stamp}},
+    }
+    if with_money:
+        out['Due (USD)'] = {'number': row['due']}
+        out['Payment Status'] = {'rich_text': text(row['status'])}
+        out['Summary:'] = {'rich_text': text(row['summary'])}
+    return out
+
+
+def fingerprint_wanted(row, with_money):
+    fp = [clean(row['go_id']) or row['go_name'], row['claims'], row['joiners']]
+    if with_money:
+        fp += [row['due'], row['status'], row['summary']]
+    return fp
+
+
+def fingerprint_existing(page, with_money):
+    props = page['properties']
+    go = ''
+    for item in props.get('GO Page', {}).get('rich_text', []):
+        if item.get('type') == 'mention' and item['mention'].get('type') == 'page':
+            go = clean(item['mention']['page']['id'])
+        else:
+            go = item.get('plain_text', '')
+        break
+    fp = [go, value(props.get('Claims')) or '',
+          sorted(clean(r['id']) for r in props.get('Username', {}).get('relation', []))]
+    if with_money:
+        fp += [props.get('Due (USD)', {}).get('number'),
+               value(props.get('Payment Status')) or '', value(props.get('Summary:')) or '']
+    return fp
+
+
+def reconcile(name, mirror, rows, with_money, stamp):
+    wanted = {r['source']: r for r in rows}
+    existing = {}
+    for page in query(mirror):
+        key = value(page['properties'].get('Source claim'))
+        if key:                       # rows without a Source claim were not made by this script
+            existing[key] = page
+    created = changed = removed = same = 0
+    for key, row in wanted.items():
+        page = existing.get(key)
+        if page is None:
+            if not DRY_RUN:
+                api('POST', 'pages', {'parent': {'type': 'data_source_id', 'data_source_id': mirror},
+                                      'properties': properties(row, stamp, with_money)})
+                time.sleep(PAUSE)
+            created += 1
+        elif fingerprint_existing(page, with_money) != fingerprint_wanted(row, with_money):
+            if not DRY_RUN:
+                api('PATCH', 'pages/' + page['id'], {'properties': properties(row, stamp, with_money)})
+                time.sleep(PAUSE)
+            changed += 1
+        else:
+            same += 1
+    for key, page in existing.items():
+        if key not in wanted:
+            if not DRY_RUN:
+                api('PATCH', 'pages/' + page['id'], {'in_trash': True})
+                time.sleep(PAUSE)
+            removed += 1
+    print('%-19s %3d rows | new %d, changed %d, removed %d, unchanged %d'
+          % (name, len(wanted), created, changed, removed, same))
+
+
+def main():
+    if not TOKEN:
+        sys.exit('NOTION_TOKEN is not set.')
+    started = time.time()
+    stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
+    owed, ship = collect()          # read everything first; if any read fails, nothing is written
+    print('DRY RUN, nothing will be written' if DRY_RUN else 'Live run')
+    reconcile('Balances', BALANCES, owed, True, stamp)
+    reconcile('Ready for Shipping', SHIPPING, ship, False, stamp)
+    print('Finished in %.0f seconds' % (time.time() - started))
+
+
+if __name__ == '__main__':
+    main()
