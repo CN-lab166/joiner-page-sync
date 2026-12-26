@@ -6,10 +6,19 @@ all four Claims databases (This & That, Suiatsu, Kit & Cam's, KNOW):
 - **Balances**: every claim with money owed
 - **Ready for Shipping**: every claim that is ready to ship
 
-GitHub runs `sync.py` on a timer. Each run reads the four Claims databases,
-compares them with the two lists, and adds, updates or removes rows so the lists
-match. It never writes to the Claims databases, and it only touches rows it
-created itself.
+Each run reads the four Claims databases, compares them with the two lists, and
+adds, updates or removes rows so the lists match. It never writes to the Claims
+databases, and it only touches rows it created itself.
+
+It also sets up new **Active Joiner pages** (the pages the payment form's
+Username points at). A new page that is still blank gets the "Active Joiner"
+template, and each section's empty Username filter is filled in with that joiner.
+
+## What starts a run
+
+- **cron-job.org** presses "Run workflow" every 2 minutes. This is the main timer.
+- **GitHub's own timer** (the `cron` line in `.github/workflows/sync.yml`) is the
+  backup. GitHub runs it when it has room, roughly every 40 minutes.
 
 ## Setup
 
@@ -25,14 +34,16 @@ The token only ever lives in that secret. Never put it in a file here.
 - **Is it running?** The Actions tab lists every run with a green check or a red X.
 - **Run it right now:** Actions tab, "Joiner page sync", Run workflow.
 - **Preview without changing anything:** same button, tick "Preview only".
-- **Pause it:** Actions tab, "Joiner page sync", the "..." menu, Disable workflow.
-- **Change how often it runs:** edit the `cron` line in `.github/workflows/sync.yml`.
+- **Pause it:** pause the job on cron-job.org, and also Actions tab, "Joiner page
+  sync", the "..." menu, Disable workflow. Pausing only one leaves the other running.
+- **Change how often it runs:** edit the schedule on cron-job.org.
 
 A normal run prints something like:
 
     Live run
     Balances            102 rows | new 2, changed 1, removed 3, unchanged 96
     Ready for Shipping   23 rows | new 0, changed 0, removed 0, unchanged 23
+    Active Joiner pages   1 new  | template applied 1, filters filled 5, not linked to a joiner yet 0
     Finished in 18 seconds
 
 ## Things to know
@@ -47,6 +58,19 @@ A normal run prints something like:
   `Claims`, `Username`, `GO Page`, `GO Status`, `Ready for Shipping GOs Only`,
   and the GO relation in each Claims database.
 - **New comeback with its own Claims database?** Add one line to `CLAIMS` and one
-  to `GO_RELATION` at the top of `sync.py`.
+  to `GO_RELATION` at the top of `sync.py`. Add its section to the Active Joiner
+  template in Notion too, with an empty Username filter chip.
+- **Active Joiner pages, what gets touched:** only pages created after
+  December 26, 2026 (`NOT_BEFORE` in `sync.py`), and only within their first two
+  weeks. A blank page gets the template. A section is only changed when its
+  Username chip is there but empty, so anything already chosen by hand stays.
+  Sections need to sit directly on the page, not inside a toggle.
+- **Joiners with no archived profile:** their Archive HQ section is set to
+  "Username is empty" so it shows nothing instead of everyone's archived claims.
+- **If the Active Joiner template is ever replaced by a new one,** update
+  `ACTIVE_JOINER_TEMPLATE` in `sync.py` with the new template's id.
+- **If the cron-job.org timer stops,** the usual cause is its GitHub token
+  expiring. Make a new fine-grained token (Actions: read and write, this
+  repository only) and paste it into the job's Authorization header.
 - GitHub can pause timers on repositories with no activity for a long stretch.
   If the lists stop updating, check the Actions tab first.

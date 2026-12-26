@@ -14,6 +14,11 @@ Each run:
 It only ever touches mirror rows it created itself (rows with a Source claim).
 Nothing in the Claims databases is ever written to.
 
+It also sets up new Active Joiner pages: a page that is still blank gets the
+"Active Joiner" template, and every section whose Username filter chip is empty
+gets it filled in with that joiner. Pages created before this was added, and
+pages that already have something on them, are left alone.
+
 Settings come from the environment:
   NOTION_TOKEN   required. A Notion token with access to the databases below.
   DRY_RUN        optional. Set to 1 to print what would change without writing.
@@ -43,6 +48,15 @@ SHIPPING = '441aa1fc-d25e-81a6-a99a-000b624de625'
 # Name of the relation from each Claims database to its admin GO database.
 GO_RELATION = {'know': ' KNOW GO', 'suiatsu': 'GO', 'tt': 'GO', 'kc': 'GO'}
 
+# Active Joiner pages (the pages the payment form's Username points at).
+ACTIVE_JOINERS = 'f5c9648f-3066-4e84-82d5-ae66f20e48eb'          # Active Joiners Database
+ACTIVE_JOINER_TEMPLATE = '442aa1fc-d25e-80a4-88ff-ed0f0ca519fe'  # its "Active Joiner" template
+ARCHIVE_CLAIMS = '2f9aa1fc-d25e-805f-a390-000b51d0c0a2'          # Archive HQ claims
+NOT_BEFORE = '2026-12-26T05:00:00Z'   # pages created before this are never touched
+NEW_PAGE_DAYS = 14                    # only look at pages created this recently
+RECHECK_HOURS = 48                    # keep checking a new page's filters for this long
+VIEWS_VERSION = '2026-03-11'          # the view endpoints need this newer API version
+
 MIN_DUE = 0.005   # same cutoff the Payment Status formula uses
 PAUSE = 0.34      # seconds between writes, to stay under Notion's rate limit
 
@@ -50,11 +64,11 @@ TOKEN = os.environ.get('NOTION_TOKEN', '').strip()
 DRY_RUN = os.environ.get('DRY_RUN', '').strip().lower() in ('1', 'true', 'yes')
 
 
-def api(method, path, body=None):
+def api(method, path, body=None, version=None):
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(API + path, data=data, method=method, headers={
         'Authorization': 'Bearer ' + TOKEN,
-        'Notion-Version': VERSION,
+        'Notion-Version': version or VERSION,
         'Content-Type': 'application/json',
     })
     for attempt in range(6):
@@ -257,6 +271,71 @@ def reconcile(name, mirror, rows, with_money, stamp):
           % (name, len(wanted), created, changed, removed, same))
 
 
+def top_blocks(page_id):
+    return api('GET', 'blocks/%s/children?page_size=100' % page_id)['results']
+
+
+def setup_active_joiners():
+    """Give new Active Joiner pages the template and fill in each section's Username chip."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    since = max((now - datetime.timedelta(days=NEW_PAGE_DAYS)).strftime('%Y-%m-%dT%H:%M:%SZ'), NOT_BEFORE)
+    pages = query(ACTIVE_JOINERS, {'timestamp': 'created_time', 'created_time': {'on_or_after': since}})
+    applied = filled = waiting = 0
+    for page in pages:
+        joiner = [r['id'] for r in page['properties'].get('Joiner Page', {}).get('relation', [])]
+        if len(joiner) != 1:
+            waiting += 1              # not linked to exactly one joiner page yet, so there is nothing to filter by
+            continue
+        created = datetime.datetime.fromisoformat(page['created_time'].replace('Z', '+00:00'))
+        blocks = top_blocks(page['id'])
+        if not blocks:
+            applied += 1
+            if DRY_RUN:
+                continue
+            api('PATCH', 'pages/' + page['id'],
+                {'template': {'type': 'template_id', 'template_id': ACTIVE_JOINER_TEMPLATE}})
+            last = -1                 # the sections arrive a moment later; wait until they stop appearing
+            for _ in range(20):
+                time.sleep(3)
+                blocks = top_blocks(page['id'])
+                count = sum(1 for b in blocks if b['type'] == 'child_database')
+                if count and count == last:
+                    break
+                last = count
+        elif now - created > datetime.timedelta(hours=RECHECK_HOURS):
+            continue                  # an older page that already has content: leave it alone
+        archive = None                # looked up only if an Archive HQ section needs it
+        for block in blocks:
+            if block['type'] != 'child_database':
+                continue
+            for item in api('GET', 'views?database_id=' + block['id'], version=VIEWS_VERSION)['results']:
+                view = api('GET', 'views/' + item['id'], version=VIEWS_VERSION)
+                source = view.get('data_source_id')
+                if source not in CLAIMS.values() and source != ARCHIVE_CLAIMS:
+                    continue
+                username = [p['property_id'] for p in view['configuration'].get('properties', [])
+                            if p['property_name'] == 'Username']
+                chips = dict(view.get('quick_filters') or {})
+                if len(username) != 1 or chips.get(username[0], None) != {}:
+                    continue          # only an empty Username chip is filled; anything already chosen stays
+                if source == ARCHIVE_CLAIMS:
+                    if archive is None:
+                        archive = [r['id'] for r in api('GET', 'pages/' + joiner[0])['properties']
+                                   .get('Archived HQ Profile', {}).get('relation', [])]
+                    # no archived profile: show nothing rather than everyone's archived claims
+                    want = {'relation': {'contains': archive[0]}} if archive else {'relation': {'is_empty': True}}
+                else:
+                    want = {'relation': {'contains': joiner[0]}}
+                filled += 1
+                if DRY_RUN:
+                    continue
+                chips[username[0]] = want
+                api('PATCH', 'views/' + item['id'], {'quick_filters': chips}, version=VIEWS_VERSION)
+                time.sleep(PAUSE)
+    print('%-19s %3d new  | template applied %d, filters filled %d, not linked to a joiner yet %d'
+          % ('Active Joiner pages', len(pages), applied, filled, waiting))
+
+
 def main():
     if not TOKEN:
         sys.exit('NOTION_TOKEN is not set.')
@@ -266,6 +345,7 @@ def main():
     print('DRY RUN, nothing will be written' if DRY_RUN else 'Live run')
     reconcile('Balances', BALANCES, owed, True, stamp)
     reconcile('Ready for Shipping', SHIPPING, ship, False, stamp)
+    setup_active_joiners()
     print('Finished in %.0f seconds' % (time.time() - started))
 
 
