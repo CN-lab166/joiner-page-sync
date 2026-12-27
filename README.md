@@ -56,7 +56,18 @@ A normal run prints something like:
 - **If a property is renamed in Notion**, update the matching name in `sync.py`.
   The script reads these by name: `Due (USD)`, `Payment Status`, `Summary:`,
   `Claims`, `Username`, `GO Page`, `GO Status`, `Ready for Shipping GOs Only`,
-  and the GO relation in each Claims database.
+  `Due Date`, `EMS Due Date`, and the GO relation in each Claims database.
+- **Due dates and time zones:** a claim shows its due date in the time zone of
+  whoever is looking, but Notion hands the script that text in UTC. So Payment
+  Status in Balances is a formula, not copied text. The script fills two hidden
+  helper columns, `Status Text` (the wording, with `DUEDATE` where the date goes)
+  and `Status Date` (the real due date), and the formula puts them together:
+  `if(empty(prop("Status Date")), prop("Status Text"), replace(prop("Status Text"), "DUEDATE", formatDate(prop("Status Date"), "ddd MMM D, h A")))`.
+  Each joiner then sees the date in their own time zone, the same as on the claim.
+  Leave the two helper columns in place. If the date format in the Claims formula
+  ever changes, change it in this formula too. The script checks how the columns
+  are set up on every run: if Payment Status is ever turned back into a plain text
+  column, it goes back to copying the finished wording (with dates in UTC).
 - **New comeback with its own Claims database?** Add one line to `CLAIMS` and one
   to `GO_RELATION` at the top of `sync.py`. Add its section to the Active Joiner
   template in Notion too, with an empty Username filter chip.

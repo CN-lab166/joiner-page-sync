@@ -14,6 +14,13 @@ Each run:
 It only ever touches mirror rows it created itself (rows with a Source claim).
 Nothing in the Claims databases is ever written to.
 
+Due dates and time zones: a claim's Payment Status formula shows its due date in
+the time zone of whoever is looking, but Notion gives this script the finished
+text in UTC. So the script does not copy that text as is. It stores the wording
+with a placeholder (Status Text) and the real due date (Status Date), and the
+Payment Status column in Balances is a formula that puts the two together.
+Notion then shows the date in each viewer's own time zone, the same as on the claim.
+
 It also sets up new Active Joiner pages: a page that is still blank gets the
 "Active Joiner" template, and every section whose Username filter chip is empty
 gets it filled in with that joiner. Pages created before this was added, and
@@ -58,6 +65,13 @@ RECHECK_HOURS = 48                    # keep checking a new page's filters for t
 VIEWS_VERSION = '2026-03-11'          # the view endpoints need this newer API version
 
 MIN_DUE = 0.005   # same cutoff the Payment Status formula uses
+
+# Payment Status in Balances is a formula: Status Text with DATE_TOKEN swapped for Status Date,
+# written the same way the Claims formula writes it: formatDate(date, "ddd MMM D, h A").
+DATE_TOKEN = 'DUEDATE'
+DUE_DATES = ('Due Date', 'EMS Due Date')   # the dates a claim's Payment Status can mention
+DAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 PAUSE = 0.34      # seconds between writes, to stay under Notion's rate limit
 
 TOKEN = os.environ.get('NOTION_TOKEN', '').strip()
@@ -121,6 +135,46 @@ def clean(page_id):
     return (page_id or '').replace('-', '').lower()
 
 
+def date_start(prop):
+    """Start of the date in a date property or a date rollup, exactly as Notion gives it ('' if none)."""
+    if not prop:
+        return ''
+    inner = prop.get(prop.get('type')) or {}
+    if prop.get('type') == 'rollup':
+        if inner.get('type') == 'array':
+            inner = next((i.get('date') for i in inner.get('array', []) if i.get('date')), None) or {}
+        else:
+            inner = inner.get('date') or {}
+    return inner.get('start') or ''
+
+
+def moment(start):
+    """A date's start as a UTC datetime. A date with no time counts as midnight, as it does in a formula."""
+    if not start:
+        return None
+    if 'T' not in start:
+        day = datetime.date.fromisoformat(start)
+        return datetime.datetime(day.year, day.month, day.day, tzinfo=datetime.timezone.utc)
+    return datetime.datetime.fromisoformat(start.replace('Z', '+00:00')).astimezone(datetime.timezone.utc)
+
+
+def utc_label(start):
+    """How formatDate(date, "ddd MMM D, h A") reads when Notion works it out in UTC, e.g. 'Mon Dec 28, 2 AM'."""
+    at = moment(start)
+    return '%s %s %d, %d %s' % (DAYS[at.weekday()], MONTHS[at.month - 1], at.day,
+                                at.hour % 12 or 12, 'AM' if at.hour < 12 else 'PM')
+
+
+def split_status(status, props):
+    """(wording with the due date swapped for DATE_TOKEN, that due date's start).
+    If no due date of the claim appears in the wording, the wording is kept whole and the date is ''."""
+    for name in DUE_DATES:
+        start = date_start(props.get(name))
+        if start and utc_label(start) in status:
+            return status.replace(utc_label(start), DATE_TOKEN), start
+    return status, ''
+
+
 _titles = {}
 
 
@@ -175,9 +229,13 @@ def collect():
             if due < MIN_DUE:
                 continue
             row = base_row(stack, page)
+            status = (value(props.get('Payment Status')) or '')[:2000]
+            status_text, status_date = split_status(status, props)
             row.update({
                 'due': round(due, 2),
-                'status': (value(props.get('Payment Status')) or '')[:2000],
+                'status': status,              # the finished wording, with its date in UTC
+                'status_text': status_text,    # the wording with DATE_TOKEN where the date goes
+                'status_date': status_date,    # the due date itself ('' if the wording has none)
                 'summary': (value(props.get('Summary:')) or '')[:2000],
             })
             owed.append(row)
@@ -189,6 +247,21 @@ def collect():
 
 def text(s):
     return [{'type': 'text', 'text': {'content': s}}] if s else []
+
+
+# How the Payment Status columns in Balances are set up. main() fills this in from the database itself.
+STATUS = {'as_text': True, 'split': False}
+
+
+def read_status_setup():
+    """Look at the Balances columns so the script writes what is there to be written."""
+    cols = api('GET', 'data_sources/' + BALANCES)['properties']
+    STATUS['as_text'] = cols.get('Payment Status', {}).get('type') == 'rich_text'
+    STATUS['split'] = (cols.get('Status Text', {}).get('type') == 'rich_text'
+                       and cols.get('Status Date', {}).get('type') == 'date')
+    if not STATUS['as_text'] and not STATUS['split']:
+        print('WARNING: Payment Status in Balances cannot be filled in: it is not a text column, '
+              'and the Status Text and Status Date columns it would be built from are missing.')
 
 
 def properties(row, stamp, with_money):
@@ -209,15 +282,23 @@ def properties(row, stamp, with_money):
     }
     if with_money:
         out['Due (USD)'] = {'number': row['due']}
-        out['Payment Status'] = {'rich_text': text(row['status'])}
         out['Summary:'] = {'rich_text': text(row['summary'])}
+        if STATUS['as_text']:     # Payment Status is a plain text column: copy the finished wording
+            out['Payment Status'] = {'rich_text': text(row['status'])}
+        if STATUS['split']:       # Payment Status is a formula built from these two
+            out['Status Text'] = {'rich_text': text(row['status_text'])}
+            out['Status Date'] = {'date': {'start': row['status_date']} if row['status_date'] else None}
     return out
 
 
 def fingerprint_wanted(row, with_money):
     fp = [clean(row['go_id']) or row['go_name'], row['claims'], row['joiners']]
     if with_money:
-        fp += [row['due'], row['status'], row['summary']]
+        fp += [row['due'], row['summary']]
+        if STATUS['as_text']:
+            fp += [row['status']]
+        if STATUS['split']:
+            fp += [row['status_text'], moment(row['status_date'])]
     return fp
 
 
@@ -233,8 +314,11 @@ def fingerprint_existing(page, with_money):
     fp = [go, value(props.get('Claims')) or '',
           sorted(clean(r['id']) for r in props.get('Username', {}).get('relation', []))]
     if with_money:
-        fp += [props.get('Due (USD)', {}).get('number'),
-               value(props.get('Payment Status')) or '', value(props.get('Summary:')) or '']
+        fp += [props.get('Due (USD)', {}).get('number'), value(props.get('Summary:')) or '']
+        if STATUS['as_text']:
+            fp += [value(props.get('Payment Status')) or '']
+        if STATUS['split']:
+            fp += [value(props.get('Status Text')) or '', moment(date_start(props.get('Status Date')))]
     return fp
 
 
@@ -342,7 +426,12 @@ def main():
     started = time.time()
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds')
     owed, ship = collect()          # read everything first; if any read fails, nothing is written
+    read_status_setup()
     print('DRY RUN, nothing will be written' if DRY_RUN else 'Live run')
+    unmatched = sum(1 for r in owed if not r['status_date'] and (' AM' in r['status'] or ' PM' in r['status']))
+    if unmatched:
+        print('NOTE: %d Payment Status texts mention a time that matches no due date on the claim, '
+              'so they are shown as Notion gave them (UTC).' % unmatched)
     reconcile('Balances', BALANCES, owed, True, stamp)
     reconcile('Ready for Shipping', SHIPPING, ship, False, stamp)
     setup_active_joiners()
