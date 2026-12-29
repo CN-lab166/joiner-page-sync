@@ -65,7 +65,7 @@ ARCHIVED_PROFILE = 'Archived HQ Profile'           # its link to a joiner's page
 STILL_DUE = '\U0001F9FE Still Due'                  # same label the four Claims formulas use for a balance left over
 # Trial switch: while this set has page ids in it, old HQ claims are shown only on those
 # Joiner Masterlist pages. Empty it (set()) to show old HQ claims for every linked joiner.
-ARCHIVE_ONLY_FOR = {'391aa1fcd25e808396c0cb7ab1c91e89'}   # Pinkhairband (GOM)
+ARCHIVE_ONLY_FOR = set()   # empty: old HQ claims show for every linked joiner
 
 # Active Joiner pages (the pages the payment form's Username points at).
 ACTIVE_JOINERS = 'f5c9648f-3066-4e84-82d5-ae66f20e48eb'          # Active Joiners Database
