@@ -34,9 +34,11 @@ Settings come from the environment:
 import datetime
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 API = 'https://api.notion.com/v1/'
@@ -53,7 +55,17 @@ BALANCES = '441aa1fc-d25e-8139-bd99-000bd0cbc48c'
 SHIPPING = '441aa1fc-d25e-81a6-a99a-000b624de625'
 
 # Name of the relation from each Claims database to its admin GO database.
-GO_RELATION = {'know': ' KNOW GO', 'suiatsu': 'GO', 'tt': 'GO', 'kc': 'GO'}
+GO_RELATION = {'know': ' KNOW GO', 'suiatsu': 'GO', 'tt': 'GO', 'kc': 'GO', 'archive': 'GO'}
+
+# The old HQ ("Archive Claims") is read too, but it is built differently from the four above:
+# its claims point at the old joiner list, it has no Summary: formula, and its Payment Status
+# says "Paid" once initials are paid even when EMS is still owed. See collect_archive().
+JOINERS = 'c418c1de-4643-4f67-80d3-b4cb78aec995'   # Joiner Masterlist (the shared one)
+ARCHIVED_PROFILE = 'Archived HQ Profile'           # its link to a joiner's page in the old joiner list
+STILL_DUE = '\U0001F9FE Still Due'                  # same label the four Claims formulas use for a balance left over
+# Trial switch: while this set has page ids in it, old HQ claims are shown only on those
+# Joiner Masterlist pages. Empty it (set()) to show old HQ claims for every linked joiner.
+ARCHIVE_ONLY_FOR = {'391aa1fcd25e808396c0cb7ab1c91e89'}   # Pinkhairband (GOM)
 
 # Active Joiner pages (the pages the payment form's Username points at).
 ACTIVE_JOINERS = 'f5c9648f-3066-4e84-82d5-ae66f20e48eb'          # Active Joiners Database
@@ -66,10 +78,11 @@ VIEWS_VERSION = '2026-03-11'          # the view endpoints need this newer API v
 
 MIN_DUE = 0.005   # same cutoff the Payment Status formula uses
 
-# Payment Status in Balances is a formula: Status Text with DATE_TOKEN swapped for Status Date,
-# written the same way the Claims formula writes it: formatDate(date, "ddd MMM D, h A").
-DATE_TOKEN = 'DUEDATE'
-DUE_DATES = ('Due Date', 'EMS Due Date')   # the dates a claim's Payment Status can mention
+# Payment Status in Balances is a formula: Status Text with DATE_TOKEN or DAY_TOKEN swapped for
+# Status Date, written the same way the claim's own formula writes it.
+DATE_TOKEN = 'DUEDATE'   # a date written as formatDate(date, "ddd MMM D, h A")
+DAY_TOKEN = 'DUEDAY'     # a date written as formatDate(date, "MMM D"), which the old HQ uses
+DUE_DATES = ('Due Date', 'EMS Due Date', 'GO Due Date')   # the dates a claim's Payment Status can mention
 DAYS = ('Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
 MONTHS = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')
 PAUSE = 0.34      # seconds between writes, to stay under Notion's rate limit
@@ -165,13 +178,23 @@ def utc_label(start):
                                 at.hour % 12 or 12, 'AM' if at.hour < 12 else 'PM')
 
 
+def utc_day_label(start):
+    """How formatDate(date, "MMM D") reads when Notion works it out in UTC, e.g. 'Dec 21'."""
+    at = moment(start)
+    return '%s %d' % (MONTHS[at.month - 1], at.day)
+
+
 def split_status(status, props):
-    """(wording with the due date swapped for DATE_TOKEN, that due date's start).
+    """(wording with the due date swapped for DATE_TOKEN or DAY_TOKEN, that due date's start).
     If no due date of the claim appears in the wording, the wording is kept whole and the date is ''."""
-    for name in DUE_DATES:
-        start = date_start(props.get(name))
-        if start and utc_label(start) in status:
+    starts = [s for s in (date_start(props.get(name)) for name in DUE_DATES) if s]
+    for start in starts:                      # the long form, "Mon Dec 28, 2 AM"
+        if utc_label(start) in status:
             return status.replace(utc_label(start), DATE_TOKEN), start
+    for start in starts:                      # the day-only form, "Dec 21" (not the start of "Dec 211")
+        found = re.search(r'(?<![A-Za-z])%s(?!\d)' % re.escape(utc_day_label(start)), status)
+        if found:
+            return status[:found.start()] + DAY_TOKEN + status[found.end():], start
     return status, ''
 
 
@@ -216,7 +239,7 @@ def base_row(stack, page):
 
 
 def collect():
-    """Read the four Claims databases. Returns (rows owed, rows ready to ship)."""
+    """Read the four Claims databases and the old HQ. Returns (rows owed, rows ready to ship)."""
     owed, ship = [], []
     owed_filter = {'property': 'Due (USD)', 'formula': {'number': {'greater_than_or_equal_to': MIN_DUE}}}
     # Narrow to GOs marked Ready for Shipping, then let the workspace's own
@@ -242,7 +265,100 @@ def collect():
         for page in query(source, ship_filter):
             if value(page['properties'].get('Ready for Shipping GOs Only')):
                 ship.append(base_row(stack, page))
+    collect_archive(owed, ship, owed_filter, ship_filter)
     return owed, ship
+
+
+def usd(amount):
+    return '${:,.2f}'.format(amount)
+
+
+def archive_joiners():
+    """Old joiner list page -> Joiner Masterlist page, from each joiner's Archived HQ Profile link."""
+    column = api('GET', 'data_sources/' + JOINERS)['properties'][ARCHIVED_PROFILE]['id']
+    people, cursor = {}, None
+    while True:
+        body = {'page_size': 100}
+        if cursor:
+            body['start_cursor'] = cursor
+        res = api('POST', 'data_sources/%s/query?filter_properties=%s' % (JOINERS, urllib.parse.quote(column)), body)
+        for page in res['results']:
+            for link in page['properties'].get(ARCHIVED_PROFILE, {}).get('relation', []):
+                people[clean(link['id'])] = clean(page['id'])
+        if not res.get('has_more'):
+            return people
+        cursor = res['next_cursor']
+
+
+def archive_summary(props, due):
+    """The breakdown line for an old HQ claim, worded like the Summary: formula of the other four.
+    Follows the old HQ's own Due (USD) formula. If the parts do not add up to the balance, say only the balance."""
+    number = lambda name: value(props.get(name)) or 0
+    parts = []
+    if not props.get('Initials Paid', {}).get('checkbox'):
+        if number('CAD GO Initals') > 0:
+            initials = number('CAD GO Initals') / 1.39
+        elif number('GO Initials') > 0:
+            initials = number('GO Initials')
+        else:
+            initials = number('Initials')
+        if initials > 0:
+            parts.append(('Initials', initials))
+    if not props.get('EMS Paid', {}).get('checkbox'):
+        ems = number('GO EMS') if number('GO EMS') > 0 else number('EMS')
+        if ems > 0:
+            parts.append(('EMS', ems))
+    if not parts or abs(sum(amount for _, amount in parts) - due) > 0.011:
+        return 'Balance: ' + usd(due)
+    return ' + '.join('%s: %s' % (name, usd(amount)) for name, amount in parts)
+
+
+def collect_archive(owed, ship, owed_filter, ship_filter):
+    """Add the old HQ's claims. A claim is shown on the joiner's page in the Joiner Masterlist,
+    found through that joiner's Archived HQ Profile link; a claim whose joiner has no such link is left out."""
+    people = archive_joiners()
+    left_out = set()
+
+    def row_for(page):
+        row = base_row('archive', page)
+        old_profiles = row['joiners']
+        row['joiners'] = sorted(people[p] for p in old_profiles if p in people)
+        if not row['joiners']:
+            left_out.update(old_profiles or ['(no username)'])
+            return None
+        if ARCHIVE_ONLY_FOR:
+            row['joiners'] = [j for j in row['joiners'] if j in ARCHIVE_ONLY_FOR]
+            if not row['joiners']:
+                return None
+        return row
+
+    counts = [0, 0]
+    for page in query(ARCHIVE_CLAIMS, owed_filter):
+        props = page['properties']
+        due = value(props.get('Due (USD)')) or 0
+        if due < MIN_DUE:
+            continue
+        row = row_for(page)
+        if not row:
+            continue
+        status = (value(props.get('Payment Status')) or '')[:2000]
+        if not status or status.startswith('\u2705'):   # the old HQ says Paid once initials are paid
+            status = STILL_DUE
+        status_text, status_date = split_status(status, props)
+        row.update({'due': round(due, 2), 'status': status, 'status_text': status_text,
+                    'status_date': status_date, 'summary': archive_summary(props, due)})
+        owed.append(row)
+        counts[0] += 1
+    for page in query(ARCHIVE_CLAIMS, ship_filter):
+        if value(page['properties'].get('Ready for Shipping GOs Only')):
+            row = row_for(page)
+            if row:
+                ship.append(row)
+                counts[1] += 1
+    print('Old HQ%s: with a balance %d, ready to ship %d. Left out: claims of %d old HQ joiners '
+          'with no Archived HQ Profile link on a Joiner Masterlist page.'
+          % (' (trial, %d page only)' % len(ARCHIVE_ONLY_FOR) if ARCHIVE_ONLY_FOR else '',
+             counts[0], counts[1], len(left_out)))
 
 
 def text(s):

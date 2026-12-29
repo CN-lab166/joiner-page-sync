@@ -62,12 +62,27 @@ A normal run prints something like:
   Status in Balances is a formula, not copied text. The script fills two hidden
   helper columns, `Status Text` (the wording, with `DUEDATE` where the date goes)
   and `Status Date` (the real due date), and the formula puts them together:
-  `if(empty(prop("Status Date")), prop("Status Text"), replace(prop("Status Text"), "DUEDATE", formatDate(prop("Status Date"), "ddd MMM D, h A")))`.
+  `if(empty(prop("Status Date")), prop("Status Text"), replace(replace(prop("Status Text"), "DUEDATE", formatDate(prop("Status Date"), "ddd MMM D, h A")), "DUEDAY", formatDate(prop("Status Date"), "MMM D")))`.
   Each joiner then sees the date in their own time zone, the same as on the claim.
   Leave the two helper columns in place. If the date format in the Claims formula
   ever changes, change it in this formula too. The script checks how the columns
   are set up on every run: if Payment Status is ever turned back into a plain text
   column, it goes back to copying the finished wording (with dates in UTC).
+- **The old HQ (Archive Claims) is included too**, with three differences, because
+  that table is built differently from the four newer Claims tables:
+  - Its claims point at the old joiner list. A claim is shown on the joiner's page in
+    the Joiner Masterlist, found through that page's `Archived HQ Profile` link. If a
+    joiner has no such link, their old HQ claims are left out. Each run prints how many
+    old HQ joiners were left out for that reason.
+  - Its Payment Status reads "Paid" once initials are paid, even when EMS is still
+    owed. For a claim that still has a balance, the script writes "Still Due" instead.
+  - It has no `Summary:` formula, so the script writes the breakdown line itself
+    (`Initials: $35.00 + EMS: $11.62`), following the old HQ's own `Due (USD)` formula.
+  The old HQ writes dates as `MMM D`, so the Payment Status formula in Balances also
+  swaps a second placeholder, `DUEDAY`, for the date in that format.
+- **Trial switch for the old HQ:** `ARCHIVE_ONLY_FOR` near the top of `sync.py` lists the
+  Joiner Masterlist pages that get old HQ rows. While it has page ids in it, only those
+  pages do. Change it to `set()` to show old HQ claims for every linked joiner.
 - **New comeback with its own Claims database?** Add one line to `CLAIMS` and one
   to `GO_RELATION` at the top of `sync.py`. Add its section to the Active Joiner
   template in Notion too, with an empty Username filter chip.
